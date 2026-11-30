@@ -110,10 +110,6 @@ def iter_chunks(size: int) -> tuple[list[tuple[int, int]], bool]:
 class _WsDisconnect(Exception):
     """Internal signal: this worker's WS needs to reconnect (with chunk replay)."""
 
-    def __init__(self, message: str = "", *, shed: bool = False) -> None:
-        super().__init__(message)
-        self.shed = shed
-
 
 class _UploadRestart(Exception):
     """Internal signal: the server rejected the upload; restart it from scratch."""
@@ -160,6 +156,27 @@ async def _ws_upload_one(
     final_frame: tuple[int, int] | None = (size, 0)
     last_final_resend = [0.0]
     final_resend_count = [0]
+    # Loop time of the type-7 ("final chunk ingested") message.  bdl4.js
+    # only retriggers the size-confirmation frame after this arrives
+    # ("havelastchunkconfirmation"); sending it earlier is answered with
+    # ERANGE (-7), which used to abort and restart the whole upload.
+    final_ack_at = [0.0]
+
+    # Type-5 "distress" does not close the connection in bdl4.js: it only
+    # asks for a fresh pool list so *future* reconnects land elsewhere.
+    # One shared task keeps eight workers from firing eight usc calls.
+    pool_refresh_task: list[asyncio.Task | None] = [None]
+
+    async def _refresh_pool_after_shed() -> None:
+        if refresh_pool is None:
+            return
+        try:
+            host, uri = await refresh_pool()
+        except Exception as ex:  # noqa: BLE001 - pool refresh is best effort
+            log.warning("pool refresh after distress failed: %s", ex)
+            return
+        url_holder[0] = f"wss://{host}/{uri}"
+        log.info("server in distress - refreshed upload pool for reconnects")
 
     q_lock = asyncio.Lock()
     file_lock = asyncio.Lock()
@@ -233,7 +250,11 @@ async def _ws_upload_one(
                     raise _UploadRestart(
                         f"server signalled upload error type={mtype} at pos={mpos}"
                     )
-                if mtype not in (_MsgType.CHUNK_ACK, _MsgType.BACKOFF):
+                if mtype not in (
+                    _MsgType.CHUNK_ACK,
+                    _MsgType.BACKOFF,
+                    _MsgType.SHED,
+                ):
                     log.info("ws msg type=%s pos=%s", mtype, mpos)
                 if mtype in (
                     _MsgType.CHUNK_ACK,
@@ -242,6 +263,11 @@ async def _ws_upload_one(
                 ):
                     in_flight.pop(mpos, None)
                     await _record_ack(mpos)
+                    if mtype == _MsgType.CHUNK_ACK_ALT:
+                        # Final chunk ingested: completion (type 4) is now
+                        # owed on this connection or recoverable via the
+                        # size-confirmation retrigger.
+                        final_ack_at[0] = loop.time()
                 elif mtype == _MsgType.CRC_FAIL:
                     raise MegaAPIError(
                         f"server reports chunk CRC fail at offset {mpos}"
@@ -255,13 +281,26 @@ async def _ws_upload_one(
                     # Server asks for a pause before more data is sent.
                     # Record a deadline; the send loop honors it without
                     # blocking this receive loop (acks must keep flowing).
-                    backoff_until[0] = max(
-                        backoff_until[0], loop.time() + min(mpos / 1000.0, 30.0)
-                    )
+                    pause = min(mpos / 1000.0, 30.0)
+                    backoff_until[0] = max(backoff_until[0], loop.time() + pause)
+                    # A server-requested pause is not a stalled connection:
+                    # push the ack deadlines out by the same amount.
+                    for p, (length, dl) in list(in_flight.items()):
+                        in_flight[p] = (length, dl + pause)
                     log.debug("server requested backoff %sms", mpos)
                 elif mtype == _MsgType.SHED:
-                    # "shedding connections" — drop this WS and reconnect.
-                    raise _WsDisconnect("server requested reconnect", shed=True)
+                    # "Server in distress - refresh pool target URLs" (bdl4.js).
+                    # The connection keeps working: do NOT drop it.  Closing
+                    # here replayed in-flight chunks, the server shed the
+                    # replacement too, and the resulting storm starved the
+                    # tail chunks and lost the one-shot type-7/type-4
+                    # completion.  Only future reconnects use the new pool.
+                    task = pool_refresh_task[0]
+                    if task is None or task.done():
+                        pool_refresh_task[0] = asyncio.create_task(
+                            _refresh_pool_after_shed()
+                        )
+                    log.debug("server distress (type 5) at pos=%s", mpos)
 
         while not done.is_set():
             try:
@@ -297,9 +336,14 @@ async def _ws_upload_one(
                                     not done.is_set()
                                     and final_frame is not None
                                     and not unacked_lengths
+                                    and final_ack_at[0] > 0.0
+                                    and loop.time() - final_ack_at[0] >= 3.0
                                     and loop.time() - last_final_resend[0] >= 3.0
                                 ):
                                     last_final_resend[0] = loop.time()
+                                    # bdl4.js resets havelastchunkconfirmation
+                                    # here, so the next retry is 3 s later.
+                                    final_ack_at[0] = loop.time()
                                     final_resend_count[0] += 1
                                     if final_resend_count[0] > 5:
                                         raise _UploadRestart(
@@ -320,6 +364,7 @@ async def _ws_upload_one(
                             if backoff_until[0] > loop.time():
                                 await asyncio.sleep(backoff_until[0] - loop.time())
 
+                            send_deadline = loop.time() + ACK_TIMEOUT
                             while not done.is_set():
                                 transport = getattr(ws, "transport", None)
                                 buffered = (
@@ -329,6 +374,15 @@ async def _ws_upload_one(
                                 )
                                 if buffered < WS_BUFFER_LIMIT:
                                     break
+                                # A half-dead socket can leave the buffer
+                                # permanently full; never spin here forever.
+                                if recv_task.done():
+                                    recv_task.result()
+                                    raise _WsDisconnect(
+                                        "connection closed while sending"
+                                    )
+                                if loop.time() > send_deadline:
+                                    raise _WsDisconnect("send buffer stalled")
                                 await asyncio.sleep(0.01)
 
                             if done.is_set():
@@ -373,17 +427,7 @@ async def _ws_upload_one(
                 await _drop_in_flight()
                 if done.is_set():
                     return
-                if getattr(ex, "shed", False) and refresh_pool is not None:
-                    try:
-                        host, uri = await refresh_pool()
-                        url_holder[0] = f"wss://{host}/{uri}"
-                        _log_reconnect(worker_id, "server shed - switched upload pool")
-                    except Exception as refresh_ex:
-                        _log_reconnect(
-                            worker_id, f"shed; pool refresh failed: {refresh_ex}"
-                        )
-                else:
-                    _log_reconnect(worker_id, str(ex))
+                _log_reconnect(worker_id, str(ex))
                 await asyncio.sleep(RECONNECT_DELAY)
             except Exception:
                 await _drop_in_flight()
@@ -405,6 +449,10 @@ async def _ws_upload_one(
             if not w.done():
                 w.cancel()
         await asyncio.gather(done_task, *workers, return_exceptions=True)
+        task = pool_refresh_task[0]
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         fh.close()
 
     if completion_token[0] is None:
