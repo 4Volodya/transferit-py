@@ -49,6 +49,25 @@ cli.add_command(cmd_metadata)
 
 def main() -> int:
     """Console-script entry point (registered in pyproject.toml)."""
+    import logging
+    import os
+
+    # Worker/reconnect diagnostics go to a log file, never to the terminal.
+    # Override the path with the TRANSFERIT_LOG environment variable.
+    log_path = os.environ.get("TRANSFERIT_LOG", os.path.expanduser("~/.transferit.log"))
+    try:
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    except OSError:
+        file_handler = logging.NullHandler()
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    pkg_logger = logging.getLogger("transferit")
+    pkg_logger.setLevel(logging.INFO)
+    pkg_logger.addHandler(file_handler)
+    pkg_logger.propagate = False
+    logging.getLogger("websockets").setLevel(logging.CRITICAL)
+    logging.getLogger("asyncio").setLevel(logging.CRITICAL)
     try:
         cli(standalone_mode=False)
     except click.ClickException as ex:

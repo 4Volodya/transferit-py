@@ -14,9 +14,10 @@ import enum
 import logging
 import os
 import struct
+import time
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Awaitable, Callable, Iterable
 
 import websockets
 
@@ -46,12 +47,37 @@ ACK_TIMEOUT: float = 10.0
 # = now + 5 s.
 RECONNECT_DELAY: float = 5.0
 
+# Reconnect messages are throttled so a shedding server cannot flood the
+# console: at most one line per 10 s, plus a count of suppressed lines.
+_reconnect_log = {"last": 0.0, "suppressed": 0}
+
+
+def _log_reconnect(worker_id: int, reason: str) -> None:
+    now = time.monotonic()
+    if now - _reconnect_log["last"] >= 10.0:
+        extra = ""
+        if _reconnect_log["suppressed"]:
+            extra = f" (+{_reconnect_log['suppressed']} more)"
+            _reconnect_log["suppressed"] = 0
+        _reconnect_log["last"] = now
+        log.warning(
+            "ws worker %d: %s - reconnecting in %.0fs%s",
+            worker_id,
+            reason,
+            RECONNECT_DELAY,
+            extra,
+        )
+    else:
+        _reconnect_log["suppressed"] += 1
+
 
 class _MsgType(enum.IntEnum):
     CHUNK_ACK = 1
+    CHUNK_ALREADY = 2
     CRC_FAIL = 3
     COMPLETE = 4
     SHED = 5
+    BACKOFF = 6
     CHUNK_ACK_ALT = 7
 
 
@@ -84,6 +110,14 @@ def iter_chunks(size: int) -> tuple[list[tuple[int, int]], bool]:
 class _WsDisconnect(Exception):
     """Internal signal: this worker's WS needs to reconnect (with chunk replay)."""
 
+    def __init__(self, message: str = "", *, shed: bool = False) -> None:
+        super().__init__(message)
+        self.shed = shed
+
+
+class _UploadRestart(Exception):
+    """Internal signal: the server rejected the upload; restart it from scratch."""
+
 
 async def _ws_upload_one(
     ws_host: str,
@@ -95,6 +129,7 @@ async def _ws_upload_one(
     concurrency: int = DEFAULT_CONCURRENCY,
     size: int | None = None,
     progress=None,
+    refresh_pool: Callable[[], Awaitable[tuple[str, str]]] | None = None,
 ) -> tuple[bytes, list[list[int]]]:
     """
     Upload a single file across up to ``concurrency`` WebSockets.  Returns
@@ -107,7 +142,7 @@ async def _ws_upload_one(
     on WS close the in-flight chunks are prepended back to the queue
     (``toresend``), and the socket re-opens after a 5 s delay.
     """
-    url = f"wss://{ws_host}/{ws_uri}"
+    url_holder = [f"wss://{ws_host}/{ws_uri}"]
     if size is None:
         size = path.stat().st_size
 
@@ -116,6 +151,15 @@ async def _ws_upload_one(
     if need_empty_tail:
         work_queue.append((size, 0))
     total_chunks = len(work_queue)
+
+    # Retrigger frame: the empty size-confirmation frame at offset ==
+    # size.  Matches the official client (bdl4.js "Missing upload
+    # confirmation ... retriggering" -> [file.size, 0, fileno]).  If the
+    # connection carrying the final frame drops before the type-4 token
+    # arrives, resending this frame prompts the server to send it again.
+    final_frame: tuple[int, int] | None = (size, 0)
+    last_final_resend = [0.0]
+    final_resend_count = [0]
 
     q_lock = asyncio.Lock()
     file_lock = asyncio.Lock()
@@ -165,6 +209,7 @@ async def _ws_upload_one(
         # dict keeps them in sync and iteration hits cache.
         in_flight: dict[int, tuple[int, float]] = {}
         loop = asyncio.get_running_loop()
+        backoff_until = [0.0]
 
         async def _drop_in_flight() -> None:
             if in_flight:
@@ -183,10 +228,18 @@ async def _ws_upload_one(
                 if crc32b(body) != mcrc:
                     raise MegaAPIError("ws CRC mismatch on server msg")
                 mtype = struct.unpack_from("<b", body, 12)[0]
-                if mtype < 0:
-                    raise MegaAPIError(f"server signalled upload error type={mtype}")
                 mpos = struct.unpack_from("<Q", body, 4)[0]
-                if mtype in (_MsgType.CHUNK_ACK, _MsgType.CHUNK_ACK_ALT):
+                if mtype < 0:
+                    raise _UploadRestart(
+                        f"server signalled upload error type={mtype} at pos={mpos}"
+                    )
+                if mtype not in (_MsgType.CHUNK_ACK, _MsgType.BACKOFF):
+                    log.info("ws msg type=%s pos=%s", mtype, mpos)
+                if mtype in (
+                    _MsgType.CHUNK_ACK,
+                    _MsgType.CHUNK_ACK_ALT,
+                    _MsgType.CHUNK_ALREADY,
+                ):
                     in_flight.pop(mpos, None)
                     await _record_ack(mpos)
                 elif mtype == _MsgType.CRC_FAIL:
@@ -198,14 +251,22 @@ async def _ws_upload_one(
                     completion_token[0] = bytes(body[14 : 14 + tlen])
                     done.set()
                     return
+                elif mtype == _MsgType.BACKOFF:
+                    # Server asks for a pause before more data is sent.
+                    # Record a deadline; the send loop honors it without
+                    # blocking this receive loop (acks must keep flowing).
+                    backoff_until[0] = max(
+                        backoff_until[0], loop.time() + min(mpos / 1000.0, 30.0)
+                    )
+                    log.debug("server requested backoff %sms", mpos)
                 elif mtype == _MsgType.SHED:
                     # "shedding connections" — drop this WS and reconnect.
-                    raise _WsDisconnect("server requested reconnect")
+                    raise _WsDisconnect("server requested reconnect", shed=True)
 
         while not done.is_set():
             try:
                 async with websockets.connect(
-                    url, max_size=None, ping_interval=20, ping_timeout=60
+                    url_holder[0], max_size=None, ping_interval=20, ping_timeout=60
                 ) as ws:
                     recv_task = asyncio.create_task(_recv_loop(ws))
                     try:
@@ -225,10 +286,39 @@ async def _ws_upload_one(
 
                             chunk = await _take_chunk()
                             if chunk is None:
-                                await asyncio.sleep(0.1)
-                                continue
+                                # Nothing queued.  If every chunk is acked
+                                # but the completion token never arrived,
+                                # the connection that carried the final
+                                # frame likely dropped before type-4.
+                                # Resend the size-confirmation frame
+                                # (idempotent) to prompt the server to
+                                # send the token again.
+                                if (
+                                    not done.is_set()
+                                    and final_frame is not None
+                                    and not unacked_lengths
+                                    and loop.time() - last_final_resend[0] >= 3.0
+                                ):
+                                    last_final_resend[0] = loop.time()
+                                    final_resend_count[0] += 1
+                                    if final_resend_count[0] > 5:
+                                        raise _UploadRestart(
+                                            "no completion token after "
+                                            "5 retriggers"
+                                        )
+                                    log.info(
+                                        "missing upload confirmation - "
+                                        "retriggering size-confirmation frame"
+                                    )
+                                    chunk = final_frame
+                                else:
+                                    await asyncio.sleep(0.1)
+                                    continue
 
                             pos, length = chunk
+
+                            if backoff_until[0] > loop.time():
+                                await asyncio.sleep(backoff_until[0] - loop.time())
 
                             while not done.is_set():
                                 transport = getattr(ws, "transport", None)
@@ -258,29 +348,42 @@ async def _ws_upload_one(
                                 crc32b(ct, crc32b(bytes(header[:16]))),
                             )
                             in_flight[pos] = (length, loop.time() + ACK_TIMEOUT)
-                            await ws.send(bytes(header))
-                            if ct:
-                                await ws.send(ct)
+                            try:
+                                await ws.send(bytes(header))
+                                if ct:
+                                    await ws.send(ct)
+                            except (
+                                websockets.ConnectionClosed,
+                                OSError,
+                                asyncio.CancelledError,
+                            ):
+                                in_flight.pop(pos, None)
+                                raise
                     finally:
                         if not recv_task.done():
                             recv_task.cancel()
-                            try:
-                                await recv_task
-                            except (asyncio.CancelledError, Exception):
-                                pass
+                        try:
+                            await recv_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
             except asyncio.CancelledError:
                 await _drop_in_flight()
                 raise
             except (_WsDisconnect, websockets.ConnectionClosed, OSError) as ex:
-                log.info(
-                    "ws worker %d: %s — reconnecting in %.0fs",
-                    worker_id,
-                    ex,
-                    RECONNECT_DELAY,
-                )
                 await _drop_in_flight()
                 if done.is_set():
                     return
+                if getattr(ex, "shed", False) and refresh_pool is not None:
+                    try:
+                        host, uri = await refresh_pool()
+                        url_holder[0] = f"wss://{host}/{uri}"
+                        _log_reconnect(worker_id, "server shed - switched upload pool")
+                    except Exception as refresh_ex:
+                        _log_reconnect(
+                            worker_id, f"shed; pool refresh failed: {refresh_ex}"
+                        )
+                else:
+                    _log_reconnect(worker_id, str(ex))
                 await asyncio.sleep(RECONNECT_DELAY)
             except Exception:
                 await _drop_in_flight()

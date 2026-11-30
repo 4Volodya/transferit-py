@@ -10,6 +10,8 @@ same session.
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -19,10 +21,15 @@ from .._models import UploadResult
 from .._transfer import cast_expiry_seconds, parse_duration
 from .._upload import (
     DEFAULT_CONCURRENCY,
+    _UploadRestart,
     _ws_upload_one,
     build_remote_tree,
     walk_folder,
 )
+
+log = logging.getLogger(__name__)
+
+MAX_UPLOAD_RESTARTS = 5
 
 ProgressCallback = Callable[[int, int], None]
 StartCallback = Callable[[int, int], None]
@@ -109,16 +116,30 @@ def do_upload(
 
     pools = api.upload_pools()
     effective_parallel = parallel if parallel else max(2, len(pools))
+    pools_state = {"list": pools, "ts": 0.0}
+    pools_lock = asyncio.Lock()
 
-    def _pick_pool(sz: int) -> tuple[str, str]:
-        for entry in pools:
+    def _pick_pool_from(pool_list: list, sz: int) -> tuple[str, str]:
+        for entry in pool_list:
             if len(entry) < 2:
                 continue
             host, uri = entry[0], entry[1]
             limit = entry[2] if len(entry) > 2 else 0
             if not limit or sz <= limit:
                 return host, uri
-        raise MegaAPIError(f"no upload pool available: {pools!r}")
+        raise MegaAPIError(f"no upload pool available: {pool_list!r}")
+
+    def _pick_pool(sz: int) -> tuple[str, str]:
+        return _pick_pool_from(pools_state["list"], sz)
+
+    async def refresh_pool(sz: int) -> tuple[str, str]:
+        """Fetch a fresh usc pool list (cached 10 s) and pick a pool for sz."""
+        async with pools_lock:
+            now = time.monotonic()
+            if now - pools_state["ts"] > 10.0:
+                pools_state["list"] = await asyncio.to_thread(api.upload_pools)
+                pools_state["ts"] = now
+            return _pick_pool_from(pools_state["list"], sz)
 
     per_file_sent = [0] * len(files)
     total_sent = [0]
@@ -127,34 +148,64 @@ def do_upload(
 
     async def upload_one(i: int, f: Path, fsize: int, rel_parent: str) -> None:
         host, uri = _pick_pool(fsize)
-        ul_key = rand_a32(6)
-        idx = fileno_provider()
+        attempt = 0
 
         async with sem:
-            if on_file_start:
-                on_file_start(idx, f, fsize)
+            while True:
+                ul_key = rand_a32(6)
+                idx = fileno_provider()
 
-            def _cb(sent: int, _tot: int) -> None:
-                # Maintain a running total instead of re-summing per_file_sent
-                # on every chunk ack — O(1) instead of O(N) per tick.
-                delta = sent - per_file_sent[i]
-                per_file_sent[i] = sent
-                total_sent[0] += delta
-                if on_progress:
-                    on_progress(min(total_sent[0], total_bytes), total_bytes)
-                if on_file_progress:
-                    on_file_progress(idx, f, sent, fsize)
+                if on_file_start:
+                    on_file_start(idx, f, fsize)
 
-            token, macs = await _ws_upload_one(
-                host,
-                uri,
-                f,
-                ul_key,
-                fileno=idx,
-                concurrency=concurrency,
-                size=fsize,
-                progress=_cb,
-            )
+                def _cb(sent: int, _tot: int) -> None:
+                    # Maintain a running total instead of re-summing
+                    # per_file_sent on every chunk ack — O(1) instead of O(N)
+                    # per tick.
+                    delta = sent - per_file_sent[i]
+                    per_file_sent[i] = sent
+                    total_sent[0] += delta
+                    if on_progress:
+                        on_progress(min(total_sent[0], total_bytes), total_bytes)
+                    if on_file_progress:
+                        on_file_progress(idx, f, sent, fsize)
+
+                try:
+                    token, macs = await _ws_upload_one(
+                        host,
+                        uri,
+                        f,
+                        ul_key,
+                        fileno=idx,
+                        concurrency=concurrency,
+                        size=fsize,
+                        progress=_cb,
+                        refresh_pool=lambda: refresh_pool(fsize),
+                    )
+                    break
+                except _UploadRestart as ex:
+                    attempt += 1
+                    if on_file_done:
+                        on_file_done(idx, f, fsize)
+                    # Roll this file's progress back to zero before retrying.
+                    total_sent[0] -= per_file_sent[i]
+                    per_file_sent[i] = 0
+                    if on_progress:
+                        on_progress(min(total_sent[0], total_bytes), total_bytes)
+                    if attempt >= MAX_UPLOAD_RESTARTS:
+                        raise MegaAPIError(
+                            f"upload of {f.name} failed after "
+                            f"{attempt} attempts: {ex}"
+                        ) from ex
+                    log.warning(
+                        "restarting upload of %s (attempt %d/%d): %s",
+                        f.name,
+                        attempt + 1,
+                        MAX_UPLOAD_RESTARTS,
+                        ex,
+                    )
+                    host, uri = await refresh_pool(fsize)
+                    continue
 
             # Ensure the overall tally matches even if the final ack arrived
             # before `_cb` observed the last byte.
