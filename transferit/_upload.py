@@ -53,6 +53,11 @@ RECONNECT_DELAY: float = 5.0
 # freeze a worker and hide the ack deadline in the same task.
 SEND_TIMEOUT: float = 30.0
 
+# Last-resort watchdog: if nothing is acked for this long while chunks are
+# still unconfirmed, re-queue everything missing.  A chunk must never be
+# able to vanish from both the work queue and every in-flight set.
+STALL_TIMEOUT: float = 60.0
+
 # Reconnect messages are throttled so a shedding server cannot flood the
 # console: at most one line per 10 s, plus a count of suppressed lines.
 _reconnect_log = {"last": 0.0, "suppressed": 0}
@@ -200,6 +205,8 @@ async def _ws_upload_one(
     done = asyncio.Event()
     bytes_acked = [0]
     progress_lock = asyncio.Lock()
+    last_ack_at = [asyncio.get_running_loop().time()]
+    stall_recovery_at = [0.0]
 
     fh = path.open("rb")
 
@@ -227,6 +234,7 @@ async def _ws_upload_one(
         length = unacked_lengths.pop(pos, None)
         if length is None:
             return
+        last_ack_at[0] = asyncio.get_running_loop().time()
         async with progress_lock:
             bytes_acked[0] += length
             if progress:
@@ -351,6 +359,26 @@ async def _ws_upload_one(
 
                             chunk = await _take_chunk()
                             if chunk is None:
+                                # Last-resort watchdog.  A chunk that is in
+                                # neither the work queue nor any in-flight
+                                # set can never be acked; recover by
+                                # re-queueing everything still unconfirmed.
+                                now = loop.time()
+                                if (
+                                    unacked_lengths
+                                    and now - last_ack_at[0] > STALL_TIMEOUT
+                                    and now - stall_recovery_at[0] > STALL_TIMEOUT
+                                ):
+                                    stall_recovery_at[0] = now
+                                    missing = sorted(unacked_lengths.items())
+                                    log.warning(
+                                        "no acks for %.0fs - re-queueing %d "
+                                        "chunk(s) to recover",
+                                        STALL_TIMEOUT,
+                                        len(missing),
+                                    )
+                                    await _prepend(missing)
+                                    continue
                                 # Nothing queued.  If every chunk is acked
                                 # but the completion token never arrived,
                                 # the connection that carried the final
@@ -438,9 +466,8 @@ async def _ws_upload_one(
                                     )
                             except TimeoutError:
                                 # ws.send() blocked: the peer stopped reading.
-                                # Drop the connection instead of hanging this
-                                # worker (and its ack deadline) forever.
-                                in_flight.pop(pos, None)
+                                # Leave the chunk in in_flight so the handler
+                                # below re-queues it for replay.
                                 raise _WsDisconnect(
                                     f"send stalled {SEND_TIMEOUT:.0f}s at pos={pos}"
                                 ) from None
@@ -449,7 +476,11 @@ async def _ws_upload_one(
                                 OSError,
                                 asyncio.CancelledError,
                             ):
-                                in_flight.pop(pos, None)
+                                # Never drop the chunk here: it is replayed by
+                                # _drop_in_flight().  Popping it (an earlier
+                                # "ghost entry" fix) lost the chunk for good -
+                                # the upload then hung silently at ~898 MiB
+                                # with nothing in flight and nothing queued.
                                 raise
                     finally:
                         if not recv_task.done():
