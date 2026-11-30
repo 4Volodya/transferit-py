@@ -182,17 +182,16 @@ async def _ws_upload_one(
         if refresh_pool is None:
             return
         try:
-            host, uri = await refresh_pool()
+            await refresh_pool()
         except Exception as ex:  # noqa: BLE001 - pool refresh is best effort
             log.warning("pool refresh after distress failed: %s", ex)
             return
-        new_url = f"wss://{host}/{uri}"
-        changed = new_url != url_holder[0]
-        url_holder[0] = new_url
-        log.info(
-            "server in distress - pool refresh: %s",
-            "new URL, draining before migrate" if changed else "same URL, staying",
-        )
+        # Only *new* uploads pick up the refreshed list.  bdl4.js keeps an
+        # in-progress file on its original pool until it completes (the old
+        # pool object survives the refresh); moving a half-uploaded file to
+        # a different storage node splits it and the server never reports
+        # the final chunk (type 7), so the upload can never complete.
+        log.info("server in distress - pool list refreshed for future uploads")
 
     q_lock = asyncio.Lock()
     file_lock = asyncio.Lock()
@@ -207,6 +206,10 @@ async def _ws_upload_one(
     progress_lock = asyncio.Lock()
     last_ack_at = [asyncio.get_running_loop().time()]
     stall_recovery_at = [0.0]
+    # Loop time when the last unconfirmed chunk was acked.  If type-7 never
+    # follows, the server has lost the file state (bdl4.js finalise() calls
+    # that "server has lost the plot" and restarts with -8).
+    all_acked_at = [0.0]
 
     fh = path.open("rb")
 
@@ -235,6 +238,8 @@ async def _ws_upload_one(
         if length is None:
             return
         last_ack_at[0] = asyncio.get_running_loop().time()
+        if not unacked_lengths:
+            all_acked_at[0] = last_ack_at[0]
         async with progress_lock:
             bytes_acked[0] += length
             if progress:
@@ -246,7 +251,7 @@ async def _ws_upload_one(
         in_flight: dict[int, tuple[int, float]] = {}
         loop = asyncio.get_running_loop()
         backoff_until = [0.0]
-        conn_url = [url_holder[0]]
+
 
         async def _drop_in_flight() -> None:
             if in_flight:
@@ -327,7 +332,7 @@ async def _ws_upload_one(
                 async with websockets.connect(
                     url_holder[0], max_size=None, ping_interval=20, ping_timeout=60
                 ) as ws:
-                    conn_url[0] = url_holder[0]
+
                     recv_task = asyncio.create_task(_recv_loop(ws))
                     try:
                         while not done.is_set():
@@ -343,19 +348,6 @@ async def _ws_upload_one(
                                 recv_task.result()
                                 if not done.is_set():
                                     raise _WsDisconnect("recv loop ended")
-
-                            if conn_url[0] != url_holder[0]:
-                                # A distress signal rotated the pool.  bdl4.js
-                                # keeps the old pool alive only until its
-                                # in-flight chunks drain, then moves new work
-                                # to the fresh URL.  Same here: drain, then
-                                # reconnect (the refreshed URL is used).
-                                if in_flight:
-                                    await asyncio.sleep(0.05)
-                                    continue
-                                raise _WsDisconnect(
-                                    "moving to refreshed upload pool"
-                                )
 
                             chunk = await _take_chunk()
                             if chunk is None:
@@ -379,6 +371,22 @@ async def _ws_upload_one(
                                     )
                                     await _prepend(missing)
                                     continue
+                                # Every chunk is acked but type-7 never came:
+                                # the server lost the file state (bdl4.js
+                                # finalise() calls this "server has lost the
+                                # plot" and restarts with -8).  A retrigger is
+                                # only valid after type-7, so restart.
+                                if (
+                                    not done.is_set()
+                                    and not unacked_lengths
+                                    and final_ack_at[0] == 0.0
+                                    and all_acked_at[0] > 0.0
+                                    and loop.time() - all_acked_at[0] > 10.0
+                                ):
+                                    raise _UploadRestart(
+                                        "all chunks acked but no final-chunk "
+                                        "confirmation (type 7)"
+                                    )
                                 # Nothing queued.  If every chunk is acked
                                 # but the completion token never arrived,
                                 # the connection that carried the final
