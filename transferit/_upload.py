@@ -47,6 +47,12 @@ ACK_TIMEOUT: float = 10.0
 # = now + 5 s.
 RECONNECT_DELAY: float = 5.0
 
+# A WS whose write buffer never drains blocks ws.send() forever (bdl4.js
+# never awaits a send: it skips sockets with bufferedAmount above the
+# adaptive limit and opens fresh ones).  Bound it so a dead socket cannot
+# freeze a worker and hide the ack deadline in the same task.
+SEND_TIMEOUT: float = 30.0
+
 # Reconnect messages are throttled so a shedding server cannot flood the
 # console: at most one line per 10 s, plus a count of suppressed lines.
 _reconnect_log = {"last": 0.0, "suppressed": 0}
@@ -175,8 +181,13 @@ async def _ws_upload_one(
         except Exception as ex:  # noqa: BLE001 - pool refresh is best effort
             log.warning("pool refresh after distress failed: %s", ex)
             return
-        url_holder[0] = f"wss://{host}/{uri}"
-        log.info("server in distress - refreshed upload pool for reconnects")
+        new_url = f"wss://{host}/{uri}"
+        changed = new_url != url_holder[0]
+        url_holder[0] = new_url
+        log.info(
+            "server in distress - pool refresh: %s",
+            "new URL, draining before migrate" if changed else "same URL, staying",
+        )
 
     q_lock = asyncio.Lock()
     file_lock = asyncio.Lock()
@@ -227,6 +238,7 @@ async def _ws_upload_one(
         in_flight: dict[int, tuple[int, float]] = {}
         loop = asyncio.get_running_loop()
         backoff_until = [0.0]
+        conn_url = [url_holder[0]]
 
         async def _drop_in_flight() -> None:
             if in_flight:
@@ -307,6 +319,7 @@ async def _ws_upload_one(
                 async with websockets.connect(
                     url_holder[0], max_size=None, ping_interval=20, ping_timeout=60
                 ) as ws:
+                    conn_url[0] = url_holder[0]
                     recv_task = asyncio.create_task(_recv_loop(ws))
                     try:
                         while not done.is_set():
@@ -322,6 +335,19 @@ async def _ws_upload_one(
                                 recv_task.result()
                                 if not done.is_set():
                                     raise _WsDisconnect("recv loop ended")
+
+                            if conn_url[0] != url_holder[0]:
+                                # A distress signal rotated the pool.  bdl4.js
+                                # keeps the old pool alive only until its
+                                # in-flight chunks drain, then moves new work
+                                # to the fresh URL.  Same here: drain, then
+                                # reconnect (the refreshed URL is used).
+                                if in_flight:
+                                    await asyncio.sleep(0.05)
+                                    continue
+                                raise _WsDisconnect(
+                                    "moving to refreshed upload pool"
+                                )
 
                             chunk = await _take_chunk()
                             if chunk is None:
@@ -345,10 +371,10 @@ async def _ws_upload_one(
                                     # here, so the next retry is 3 s later.
                                     final_ack_at[0] = loop.time()
                                     final_resend_count[0] += 1
-                                    if final_resend_count[0] > 5:
+                                    if final_resend_count[0] > 20:
                                         raise _UploadRestart(
                                             "no completion token after "
-                                            "5 retriggers"
+                                            "20 retriggers"
                                         )
                                     log.info(
                                         "missing upload confirmation - "
@@ -403,9 +429,21 @@ async def _ws_upload_one(
                             )
                             in_flight[pos] = (length, loop.time() + ACK_TIMEOUT)
                             try:
-                                await ws.send(bytes(header))
+                                await asyncio.wait_for(
+                                    ws.send(bytes(header)), SEND_TIMEOUT
+                                )
                                 if ct:
-                                    await ws.send(ct)
+                                    await asyncio.wait_for(
+                                        ws.send(ct), SEND_TIMEOUT
+                                    )
+                            except TimeoutError:
+                                # ws.send() blocked: the peer stopped reading.
+                                # Drop the connection instead of hanging this
+                                # worker (and its ack deadline) forever.
+                                in_flight.pop(pos, None)
+                                raise _WsDisconnect(
+                                    f"send stalled {SEND_TIMEOUT:.0f}s at pos={pos}"
+                                ) from None
                             except (
                                 websockets.ConnectionClosed,
                                 OSError,
